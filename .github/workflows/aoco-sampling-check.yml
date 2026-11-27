@@ -1,6 +1,7 @@
 # Temporary check of the AOCO sampling fix, for a fork only.
 # Builds the tree with and without the change to aocsam.c, with assertions on
-# and off, and runs the uao/fast_analyze isolation2 tests with both optimizers.
+# and off, and runs the uao/fast_analyze and uao/tablesample isolation2 tests
+# with both optimizers.
 # This file is not a part of the upstream pull request.
 name: AOCO sampling fix check
 
@@ -51,7 +52,7 @@ jobs:
             configure_flags: >-
               --enable-debug-extensions --with-gssapi
               --enable-debug --enable-depend
-            expect: any
+            expect: fail
     steps:
       - name: Maximize disk space
         uses: greengagedb/greengage-ci/.github/actions/maximize-disk-space@v24
@@ -84,13 +85,13 @@ jobs:
             -f ci/Dockerfile.ubuntu \
             .
 
-      - name: Run uao/fast_analyze tests
+      - name: Run sampling tests
         id: tests
         run: |
           mkdir -p "$RUNNER_TEMP/check" check_results
           cat > "$RUNNER_TEMP/check/aoco_check.mk" <<'EOF'
           .PHONY: aoco-check
-          aoco-check: ; $(MAKE) -C $(top_builddir)/src/backend generated-headers && $(MAKE) all-lib data && $(pg_isolation2_regress_installcheck) --init-file=$(top_builddir)/src/test/regress/init_file --init-file=./init_file_isolation2 uao/fast_analyze_row uao/fast_analyze_column
+          aoco-check: ; $(MAKE) -C $(top_builddir)/src/backend generated-headers && $(MAKE) all-lib data && $(pg_isolation2_regress_installcheck) --init-file=$(top_builddir)/src/test/regress/init_file --init-file=./init_file_isolation2 uao/fast_analyze_row uao/fast_analyze_column uao/tablesample_row uao/tablesample_column
           EOF
           src=/home/gpadmin/gpdb_src/src/test/isolation2
           status=0
@@ -122,7 +123,7 @@ jobs:
           find check_results -name regression.diffs -print -exec cat {} \; || true
           echo "expected: $EXPECT, tests status: $STATUS"
           case "$EXPECT:$STATUS" in
-            pass:0 | fail:1 | any:0 | any:1) ;;
+            pass:0 | fail:1) ;;
             *) exit 1 ;;
           esac
 
