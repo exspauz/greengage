@@ -1,0 +1,136 @@
+# Temporary check of the AOCO sampling fix, for a fork only.
+# Builds the tree with and without the change to aocsam.c, with assertions on
+# and off, and runs the uao/fast_analyze isolation2 tests with both optimizers.
+# This file is not a part of the upstream pull request.
+name: AOCO sampling fix check
+
+on:
+  push:
+    branches: ['aoco-sampling-ci-check']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Parent of the fix commit, branch 7.x of GreengageDB/greengage.
+  BASE_SHA: 9b1aaf36c5f5f649d2c290e0dfcee3c4409309f2
+
+jobs:
+  check:
+    name: ${{ matrix.code }}, ${{ matrix.build }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - code: fixed
+            build: assert
+            configure_flags: >-
+              --enable-debug-extensions --with-gssapi --enable-cassert
+              --enable-debug --enable-depend
+            expect: pass
+          - code: fixed
+            build: no-assert
+            configure_flags: >-
+              --enable-debug-extensions --with-gssapi
+              --enable-debug --enable-depend
+            expect: pass
+          - code: unfixed
+            build: assert
+            configure_flags: >-
+              --enable-debug-extensions --with-gssapi --enable-cassert
+              --enable-debug --enable-depend
+            expect: fail
+          - code: unfixed
+            build: no-assert
+            configure_flags: >-
+              --enable-debug-extensions --with-gssapi
+              --enable-debug --enable-depend
+            expect: any
+    steps:
+      - name: Maximize disk space
+        uses: greengagedb/greengage-ci/.github/actions/maximize-disk-space@v24
+
+      - name: Enable Docker IPv6
+        uses: greengagedb/greengage-ci/.github/actions/enable-docker-ipv6@v51
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+          fetch-tags: true
+          filter: blob:none
+
+      - name: Restore aocsam.c of the base commit
+        if: matrix.code == 'unfixed'
+        run: |
+          git checkout "$BASE_SHA" -- src/backend/access/aocs/aocsam.c
+          git status --short
+
+      - name: Build image
+        env:
+          CONFIGURE_FLAGS: ${{ matrix.configure_flags }}
+        run: |
+          docker build \
+            --build-arg SKIP_UNITTESTS=1 \
+            --build-arg CONFIGURE_FLAGS \
+            --tag ggdb7_check:latest \
+            -f ci/Dockerfile.ubuntu \
+            .
+
+      - name: Run uao/fast_analyze tests
+        id: tests
+        run: |
+          mkdir -p "$RUNNER_TEMP/check" check_results
+          cat > "$RUNNER_TEMP/check/aoco_check.mk" <<'EOF'
+          .PHONY: aoco-check
+          aoco-check: ; $(MAKE) -C $(top_builddir)/src/backend generated-headers && $(MAKE) all-lib data && $(pg_isolation2_regress_installcheck) --init-file=$(top_builddir)/src/test/regress/init_file --init-file=./init_file_isolation2 uao/fast_analyze_row uao/fast_analyze_column
+          EOF
+          src=/home/gpadmin/gpdb_src/src/test/isolation2
+          status=0
+          for optimizer in off on; do
+            name="check_optimizer_${optimizer}"
+            make_args="-C src/test/isolation2 -f Makefile -f /check/aoco_check.mk"
+            make_args="${make_args} PGOPTIONS='-c optimizer=${optimizer}' aoco-check"
+            docker run --name "$name" \
+              -v "$RUNNER_TEMP/check:/check:ro" \
+              -e TEST_OS=ubuntu \
+              -e MAKE_TEST_COMMAND="$make_args" \
+              --sysctl 'kernel.sem=500 1024000 200 4096' \
+              ggdb7_check:latest \
+              /bin/bash /home/gpadmin/gpdb_src/concourse/scripts/ic_gpdb.bash \
+              || status=1
+            mkdir -p "check_results/$name"
+            for item in results regression.diffs regression.out; do
+              docker cp "$name:$src/$item" "check_results/$name/" || true
+            done
+          done
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+
+      - name: Compare with the expectation
+        if: always()
+        env:
+          EXPECT: ${{ matrix.expect }}
+          STATUS: ${{ steps.tests.outputs.status }}
+        run: |
+          find check_results -name regression.diffs -print -exec cat {} \; || true
+          echo "expected: $EXPECT, tests status: $STATUS"
+          case "$EXPECT:$STATUS" in
+            pass:0 | fail:1 | any:0 | any:1) ;;
+            *) exit 1 ;;
+          esac
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: aoco-check-${{ matrix.code }}-${{ matrix.build }}
+          path: check_results
+          retention-days: 14
+          if-no-files-found: warn
